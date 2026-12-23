@@ -264,6 +264,77 @@ async def test_oversized_image_answers_400(client, engines, width, height, statu
         assert engines.requests == []
 
 
+def bmp(width: int, height: int, dib_size: int = 40) -> bytes:
+    """Header of a BMP of a size; a negative height is a top-down bitmap."""
+    if dib_size == 12:
+        dib = struct.pack("<IHH", dib_size, width, height)
+    else:
+        dib = struct.pack("<Iii", dib_size, width, height)
+    return b"BM" + bytes(12) + dib + bytes(32)
+
+
+def avif(width: int, height: int) -> bytes:
+    """AVIF header boxes carrying an ispe property of a size."""
+
+    def box(kind: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", len(payload) + 8) + kind + payload
+
+    ispe = box(b"ispe", bytes(4) + struct.pack(">II", width, height))
+    meta = box(b"meta", bytes(4) + box(b"iprp", box(b"ipco", ispe)))
+    return box(b"ftyp", b"avif" + bytes(4) + b"avifmif1") + meta
+
+
+def data_url(kind: str, raw: bytes) -> str:
+    return f"data:image/{kind};base64," + base64.b64encode(raw).decode()
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (bmp(640, 480), (640, 480)),
+        (bmp(640, -480), (640, 480)),
+        (bmp(17, 19, dib_size=12), (17, 19)),
+        (bmp(0, 480), None),
+        (bmp(640, 0), None),
+        (bmp(640, 480)[:20], None),
+        (b"BM" + bytes(10), None),
+        (avif(800, 600), (800, 600)),
+        (avif(0, 600), None),
+        (avif(800, 0), None),
+        (avif(800, 600)[:-6], None),
+        (avif(800, 600).replace(b"avif", b"heic"), None),
+    ],
+    ids=[
+        "bmp",
+        "bmp-top-down",
+        "bmp-core",
+        "bmp-zero-width",
+        "bmp-zero-height",
+        "bmp-truncated",
+        "bmp-short",
+        "avif",
+        "avif-zero-width",
+        "avif-zero-height",
+        "avif-truncated",
+        "avif-wrong-brand",
+    ],
+)
+def test_image_size_reads_bmp_and_avif(raw, expected):
+    kind = "bmp" if raw[:2] == b"BM" else "avif"
+    assert image_size(data_url(kind, raw)) == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "raw"), [("bmp", bmp(20_000, 10_000)), ("avif", avif(20_000, 10_000))]
+)
+async def test_oversized_bmp_and_avif_answer_400(client, engines, kind, raw):
+    part = {"type": "image_url", "image_url": {"url": data_url(kind, raw)}}
+    response = await client.post("/v1/chat/completions", json=chat(part))
+    assert response.status_code == 400
+    assert "20000 by 10000 pixels" in response.json()["error"]["message"]
+    assert engines.requests == []
+
+
 async def test_unknown_size_image_uses_megapixel(build, connect, make_config, journal):
     client = await connect(build(make_config()))
 

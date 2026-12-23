@@ -127,8 +127,71 @@ def _jpeg(data: bytes) -> tuple[int, int] | None:
     return None
 
 
+def _bmp(data: bytes) -> tuple[int, int] | None:
+    if data[:2] != b"BM" or len(data) < 18:
+        return None
+    (dib_size,) = struct.unpack("<I", data[14:18])
+    if dib_size == 12:  # BITMAPCOREHEADER: unsigned 16-bit dimensions.
+        if len(data) < 22:
+            return None
+        return struct.unpack("<HH", data[18:22])
+    if dib_size >= 40:  # BITMAPINFOHEADER and later: signed, height may be negative (top-down).
+        if len(data) < 26:
+            return None
+        width, height = struct.unpack("<ii", data[18:26])
+        return width, abs(height)
+    return None
+
+
+def _boxes(data: bytes, start: int, end: int):
+    """Yield (type, payload start, payload end) for ISO-BMFF boxes in a range."""
+    at = start
+    while at + 8 <= end:
+        (size,) = struct.unpack(">I", data[at : at + 4])
+        kind = data[at + 4 : at + 8]
+        header = 8
+        if size == 1:  # 64-bit largesize follows the type.
+            if at + 16 > end:
+                return
+            (size,) = struct.unpack(">Q", data[at + 8 : at + 16])
+            header = 16
+        elif size == 0:  # Box extends to the end of its parent.
+            size = end - at
+        if size < header or at + size > end:
+            return
+        yield kind, at + header, at + size
+        at += size
+
+
+def _avif(data: bytes) -> tuple[int, int] | None:
+    boxes = list(_boxes(data, 0, len(data)))
+    if not boxes or boxes[0][0] != b"ftyp":
+        return None
+    _, start, end = boxes[0]
+    brands = {data[i : i + 4] for i in range(start, end - 3, 4)}
+    if not brands & {b"avif", b"avis"}:
+        return None
+    for kind, meta_start, meta_end in boxes:
+        if kind != b"meta":
+            continue
+        # meta is a full box: version/flags precede its child boxes.
+        for kind, iprp_start, iprp_end in _boxes(data, meta_start + 4, meta_end):
+            if kind != b"iprp":
+                continue
+            for kind, ipco_start, ipco_end in _boxes(data, iprp_start, iprp_end):
+                if kind != b"ipco":
+                    continue
+                for kind, ispe_start, ispe_end in _boxes(data, ipco_start, ipco_end):
+                    if kind == b"ispe" and ispe_end - ispe_start >= 12:
+                        return struct.unpack(">II", data[ispe_start + 4 : ispe_start + 12])
+    return None
+
+
 def image_size(url: Any) -> tuple[int, int] | None:
-    """Width and height of a PNG, JPEG, GIF or WebP image in a base64 data: URL, or None."""
+    """Width and height of an image in a base64 data: URL, or None.
+
+    PNG, JPEG, GIF, WebP, BMP and AVIF headers are read.
+    """
     if not isinstance(url, str) or url[:5].lower() != "data:":
         return None
     header, _, text = url.partition(",")
@@ -139,7 +202,7 @@ def image_size(url: Any) -> tuple[int, int] | None:
         data = base64.b64decode(head[: len(head) // 4 * 4])
     except (binascii.Error, ValueError):
         return None
-    for read in (_png, _jpeg, _webp, _gif):
+    for read in (_png, _jpeg, _webp, _gif, _bmp, _avif):
         if (size := read(data)) is not None:
             return size if min(size) > 0 else None
     return None
